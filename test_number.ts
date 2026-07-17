@@ -1,0 +1,13 @@
+import { convertViNumbersToDigits } from './src/utils/text/numberConverter';
+const txt1 = "5 vạn năm trước";
+const txt2 = "10 vạn năm trước";
+const txt3 = "5 vạn năm nữa";
+const txt4 = "10 vạn năm";
+const txt5 = "3 vạn năm rồi";
+const txt6 = "Năm 10005 trước";
+console.log(convertViNumbersToDigits(txt1));
+console.log(convertViNumbersToDigits(txt2));
+console.log(convertViNumbersToDigits(txt3));
+console.log(convertViNumbersToDigits(txt4));
+console.log(convertViNumbersToDigits(txt5));
+console.log(convertViNumbersToDigits(txt6));

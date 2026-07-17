@@ -1,0 +1,8 @@
+{
+  "name": "Dịch truyện AI và Upload ảnh",
+  "description": "Phiên bản v11.2.9: Cải tiến thuật toán chèn ảnh, tự tải và khớp ảnh chuẩn xác",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
