@@ -17,7 +17,7 @@ import { SinoVietnameseFixerPage } from './SinoVietnameseFixerPage';
 import { GlobalReplaceModal } from './GlobalReplaceModal';
 import { validateTranslationIntegrity } from '../src/utils/text';
 import { alignParagraphBoundaries, isImageAlignmentLine } from '../utils/imagePositioning';
-import { findEpubResourceEntry, resolveEpubResourcePath } from '../utils/epubImages';
+import { analyzeEpubDocument, findEpubResourceEntry, getEpubMatchScore, normalizeForEpubMatching, resolveEpubResourcePath } from '../utils/epubImages';
 import { DEFAULT_PROMPT, generateBasePrompt } from '../constants'; // Import DEFAULT_PROMPT for smart check
 
 // Import Types and Interfaces used in props
@@ -310,7 +310,6 @@ export const MainUI: React.FC<MainUIProps> = (props) => {
             const JSZip = (await import('jszip')).default;
             const zip = await JSZip.loadAsync(fileObj);
             
-            const parser = new DOMParser();
             let totalInserted = 0;
             let modifiedFilesCount = 0;
 
@@ -329,7 +328,7 @@ export const MainUI: React.FC<MainUIProps> = (props) => {
             for (const [filename, zipEntry] of Object.entries(zip.files)) {
                 if (filename.match(/\.(html|xhtml)$/i) && !zipEntry.dir) {
                     const content = await zipEntry.async('string');
-                    const normalizedText = content.replace(/<[^>]+>/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+                    const normalizedText = normalizeForEpubMatching(content);
                     epubDocs.push({ filename, content, normalizedText });
                 }
             }
@@ -339,79 +338,28 @@ export const MainUI: React.FC<MainUIProps> = (props) => {
                 if (f.status !== FileStatus.COMPLETED || !f.translatedContent || !f.content) continue;
 
                 const rawLines = f.content.split('\n');
-                
                 const validRawTokens = rawLines
                     .filter(l => l.trim().length > 0)
                     .map(l => l.replace(/^\s*(?:[C|c]hương|Chương|Chapter|chuong|chap)?\s*\d+[\s\-._:]*/i, '').replace(/[^\p{L}\p{N}]/gu, ''))
-                    .filter(l => l.length >= 2) 
+                    .filter(l => l.length >= 2)
                     .slice(0, 3);
-                
+
                 if (validRawTokens.length === 0) continue;
 
-                let matchHtmlDoc: { filename: string, content: string } | null = null;
-                for (const item of epubDocs) {
-                    let matchCount = 0;
-                    for (const token of validRawTokens) {
-                        if (item.normalizedText.includes(token)) {
-                            matchCount++;
-                        }
-                    }
-                    if (matchCount >= Math.min(2, validRawTokens.length) || (validRawTokens.length === 1 && matchCount === 1)) {
-                        matchHtmlDoc = item;
-                        break;
-                    }
-                }
-
+                const candidates = epubDocs
+                    .map(item => ({ item, score: getEpubMatchScore(f.content, item.content) }))
+                    .sort((a, b) => b.score - a.score);
+                const matchHtmlDoc = candidates[0]?.score >= 2 ? candidates[0].item : null;
                 if (!matchHtmlDoc) continue;
 
-                const processedContent = matchHtmlDoc.content
-                    .replace(/<br\s*\/?>/gi, '\n')
-                    .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n</$1>')
-                    .replace(/<(p|div|h[1-6]|li|tr)[^>]*>/gi, '\n<$1>');
-                
-                const doc = parser.parseFromString(processedContent, 'text/html');
-                let currentText = "";
-                const imagePositions: {src: string, charIndex: number}[] = [];
-
-                function traverse(node: Node) {
-                    if (node.nodeName.toLowerCase() === 'script' || node.nodeName.toLowerCase() === 'style') return;
-                    if (node.nodeType === Node.TEXT_NODE) {
-                        currentText += node.textContent || "";
-                    } else if (node.nodeName.toLowerCase() === 'img' || node.nodeName.toLowerCase() === 'image') {
-                        const src = (node as Element).getAttribute('src') || (node as Element).getAttribute('xlink:href');
-                        if (src) {
-                            imagePositions.push({ src, charIndex: currentText.length });
-                        }
-                    } else {
-                        for (let i = 0; i < node.childNodes.length; i++) {
-                            traverse(node.childNodes[i]);
-                        }
-                    }
-                }
-
-                traverse(doc.body || doc.documentElement);
-
-                const rawText = currentText.replace(/\n\s*\n/g, '\n\n').trim();
-                const startIdx = rawText.indexOf(f.content);
+                const docAnalysis = analyzeEpubDocument(matchHtmlDoc.content);
+                const imagePositions = docAnalysis.imagePositions;
+                const paragraphBoundaries = alignParagraphBoundaries(f.content, f.translatedContent);
                 const imgInserts: { insertAfterIndex: number, src: string }[] = [];
 
-                const isLineEmpty = (l: string) => l.replace(/[\u200B-\u200D\uFEFF]/g, '').trim() === '';
-
-                if (startIdx !== -1) {
+                if (imagePositions.length > 0) {
                     for (const img of imagePositions) {
-                        const textBeforeImage = currentText.substring(0, img.charIndex);
-                        const cleanedTextBeforeImage = textBeforeImage.replace(/\n\s*\n/g, '\n\n').trim();
-                        const charIndexInRawText = cleanedTextBeforeImage.length;
-                        
-                        if (charIndexInRawText >= startIdx && charIndexInRawText <= startIdx + f.content.length) {
-                            const textBeforeImageInChunk = f.content.substring(0, charIndexInRawText - startIdx);
-                            const lines = textBeforeImageInChunk.split('\n');
-                            let nonEmpty = 0;
-                            for (const l of lines) {
-                                if (!isLineEmpty(l)) nonEmpty++;
-                            }
-                            imgInserts.push({ insertAfterIndex: nonEmpty - 1, src: img.src });
-                        }
+                        imgInserts.push({ insertAfterIndex: img.paragraphIndex, src: img.src });
                     }
                 }
 
@@ -420,21 +368,13 @@ export const MainUI: React.FC<MainUIProps> = (props) => {
                 const fileImages: Record<string, string> = { ...(f.images || {}) };
                 
                 const editLines = f.translatedContent.split('\n');
-                
-                const paragraphBoundaries = alignParagraphBoundaries(f.content, f.translatedContent);
-
                 const insertsGrouped: Record<number, string[]> = {};
 
                 for (const ins of imgInserts) {
                     const rawParagraphBoundary = Math.max(0, ins.insertAfterIndex + 1);
-                    const safeRawBoundary = Math.min(
-                        rawParagraphBoundary,
-                        paragraphBoundaries.length - 1
-                    );
+                    const safeRawBoundary = Math.min(rawParagraphBoundary, paragraphBoundaries.length - 1);
                     const targetEditBoundary = paragraphBoundaries[safeRawBoundary] ?? 0;
 
-                    // A slot is between lines: slot 0 is before the first line,
-                    // and slot editLines.length is after the final line.
                     let insertionSlot = targetEditBoundary <= 0 ? 0 : editLines.length;
                     let editParagraphCount = 0;
                     for (let i = 0; i < editLines.length; i++) {
@@ -502,7 +442,7 @@ export const MainUI: React.FC<MainUIProps> = (props) => {
             if (totalInserted > 0) {
                 props.addToast(`Đã tự động chèn ${totalInserted} ảnh vào ${modifiedFilesCount} chương.`, "success");
             } else {
-                props.addToast("Không tìm thấy vị trí nào cần chèn ảnh.", "warning");
+                props.addToast("Không tìm thấy vị trí nào cần chèn ảnh.", "info");
             }
 
         } catch (err) {
